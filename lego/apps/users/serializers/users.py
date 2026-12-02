@@ -1,4 +1,5 @@
-from datetime import UTC, datetime
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from django.utils import timezone
 from rest_framework import exceptions, serializers
@@ -257,9 +258,9 @@ class CurrentUserSerializer(serializers.ModelSerializer):
         return username
 
     def validate_christmas_slots(self, slots):
-        now = timezone.now()
+        now = timezone.now().astimezone(ZoneInfo("Europe/Oslo"))
         year = now.year if now.month == 12 else now.year - 1
-        deadline = datetime(year, 12, 31, 23, 59, 59, tzinfo=UTC)
+        deadline = datetime(year, 12, 31, 23, 59, 59, tzinfo=ZoneInfo("Europe/Oslo"))
 
         if now > deadline:
             raise serializers.ValidationError(
