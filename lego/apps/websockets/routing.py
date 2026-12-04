@@ -6,6 +6,7 @@ from channels.generic.http import AsyncHttpConsumer
 from channels.routing import ProtocolTypeRouter, URLRouter
 from structlog import get_logger
 
+from lego.apps.julerpg.consumers import RelayConsumer
 from lego.apps.websockets.auth import JWTAuthenticationMiddleware
 from lego.apps.websockets.consumers import GroupConsumer
 
@@ -29,7 +30,12 @@ class HTTPConsumer(AsyncHttpConsumer):
 
 protocols = {
     "websocket": JWTAuthenticationMiddleware(
-        URLRouter([re_path("^$", GroupConsumer.as_asgi())])
+        URLRouter(
+            [
+                re_path("^game/$", RelayConsumer.as_asgi()),
+                re_path("^$", GroupConsumer.as_asgi()),
+            ]
+        )
     )
 }
 
