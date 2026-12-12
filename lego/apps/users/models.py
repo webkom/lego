@@ -451,6 +451,7 @@ class User(
     )
 
     christmas_slots = ArrayField(models.BigIntegerField(), default=list, blank=True)
+    julerpg_state = models.JSONField(null=True, blank=True)
 
     objects = AbakusUserManager()  # type: ignore
 
