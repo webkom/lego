@@ -1,13 +1,34 @@
 import re
+import time
+
+from django.core.cache import cache
 
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
+
+from lego.apps.users.models import User
 
 ROOM = re.compile(r"^[a-z0-9-]{1,40}$")
 MAX_MESSAGE_BYTES = 64_000
 SHARED_LIST_LENGTH = 50
+SHARED_KEY = "julerpg:shared"
+CACHE_TIMEOUT = 60 * 60
+DB_SAVE_EVERY = 10
 
-# In memory only: lost on restart and not shared between daphne processes
-STATE: dict = {"users": {}, "shared": {}}
+
+def user_key(pk) -> str:
+    return f"julerpg:user:{pk}"
+
+
+async def load_user(pk):
+    state = await cache.aget(user_key(pk))
+    if state is None:
+        state = (
+            await User.objects.filter(pk=pk)
+            .values_list("julerpg_state", flat=True)
+            .afirst()
+        )
+        await cache.aset(user_key(pk), state, CACHE_TIMEOUT)
+    return state
 
 
 def group_name(room: str) -> str:
@@ -17,18 +38,30 @@ def group_name(room: str) -> str:
 class RelayConsumer(AsyncJsonWebsocketConsumer):
     """
     Relays messages between players in the same room and keeps an opaque
-    per-user state plus shared lists in memory. Game logic runs in the browser.
+    per-user state in the database (cached) and shared lists in the cache.
+    Game logic runs in the browser.
     """
 
     rooms: set[str]
 
     async def connect(self):
         self.rooms = set()
+        self.unsaved = None
+        self.dirty = False
+        self.saved_at = 0.0
         await self.accept()
 
     async def disconnect(self, code):
+        await self.save_user()
         for room in list(self.rooms):
             await self.leave(room)
+
+    async def save_user(self):
+        if not self.dirty:
+            return
+        value, self.unsaved, self.dirty = self.unsaved, None, False
+        self.saved_at = time.monotonic()
+        await User.objects.filter(pk=self.scope["user"].pk).aupdate(julerpg_state=value)
 
     async def receive(self, text_data=None, bytes_data=None, **kwargs):
         if text_data and len(text_data) <= MAX_MESSAGE_BYTES:
@@ -43,13 +76,17 @@ class RelayConsumer(AsyncJsonWebsocketConsumer):
             await self.send_json(
                 {
                     "t": "state",
-                    "user": STATE["users"].get(user.pk),
-                    "shared": STATE["shared"],
+                    "user": await load_user(user.pk),
+                    "shared": await cache.aget(SHARED_KEY, {}),
                 }
             )
             return
         if kind == "set":
-            STATE["users"][user.pk] = content.get("value")
+            self.unsaved = content.get("value")
+            self.dirty = True
+            await cache.aset(user_key(user.pk), self.unsaved, CACHE_TIMEOUT)
+            if time.monotonic() - self.saved_at >= DB_SAVE_EVERY:
+                await self.save_user()
             return
         if kind == "push":
             key = content.get("key")
@@ -59,8 +96,10 @@ class RelayConsumer(AsyncJsonWebsocketConsumer):
                     "name": user.username,
                     "value": content.get("value"),
                 }
-                items = STATE["shared"].get(key, [])
-                STATE["shared"][key] = [*items[-(SHARED_LIST_LENGTH - 1) :], entry]
+                shared = await cache.aget(SHARED_KEY, {})
+                items = shared.get(key, [])
+                shared[key] = [*items[-(SHARED_LIST_LENGTH - 1) :], entry]
+                await cache.aset(SHARED_KEY, shared, timeout=None)
             return
         if not isinstance(room, str) or not ROOM.match(room):
             return
