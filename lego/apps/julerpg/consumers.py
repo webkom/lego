@@ -1,9 +1,12 @@
+import json
 import re
 import time
 
 from django.core.cache import cache
 
+from asgiref.sync import sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
+from django_redis import get_redis_connection
 
 from lego.apps.users.models import User
 
@@ -13,6 +16,11 @@ SHARED_LIST_LENGTH = 50
 SHARED_KEY = "julerpg:shared"
 CACHE_TIMEOUT = 60 * 60
 DB_SAVE_EVERY = 10
+LOG_GAMES = {"melkekrigen"}
+LOG_ID = re.compile(r"[0-9]{1,15}-[0-9]{1,9}")
+LOG_PAGE = 2000
+MAX_ACTION_LENGTH = 200
+ACTIONS_PER_MINUTE = 40
 
 
 def user_key(pk) -> str:
@@ -33,6 +41,40 @@ async def load_user(pk):
 
 def group_name(room: str) -> str:
     return f"julerpg.{room}"
+
+
+@sync_to_async
+def add_action(game, user, action):
+    """
+    Appends to an ordered log. Redis sets the time and the server sets the user,
+    so a player can only choose what to try, and the game rules decide the rest.
+    """
+    try:
+        entry = json.dumps([user.pk, user.username, action], allow_nan=False)
+    except ValueError:
+        return
+    if len(json.dumps(action)) > MAX_ACTION_LENGTH:
+        return
+    redis = get_redis_connection("default")
+    counter = f"game:actions:{user.pk}:{int(time.time() // 60)}"
+    if redis.incr(counter) > ACTIONS_PER_MINUTE:
+        return
+    redis.expire(counter, 120)
+    redis.xadd(f"game:log:{game}", {"e": entry})
+
+
+@sync_to_async
+def read_log(game, after):
+    redis = get_redis_connection("default")
+    rows = redis.xrange(f"game:log:{game}", min=after or "-", count=LOG_PAGE)
+    seconds, microseconds = redis.time()
+    return {
+        "t": "log",
+        "game": game,
+        "now": seconds * 1000 + microseconds // 1000,
+        "more": len(rows) == LOG_PAGE,
+        "entries": [[pk.decode(), *json.loads(row[b"e"])] for pk, row in rows],
+    }
 
 
 class RelayConsumer(AsyncJsonWebsocketConsumer):
@@ -100,6 +142,17 @@ class RelayConsumer(AsyncJsonWebsocketConsumer):
                 items = shared.get(key, [])
                 shared[key] = [*items[-(SHARED_LIST_LENGTH - 1) :], entry]
                 await cache.aset(SHARED_KEY, shared, timeout=None)
+            return
+        if kind in ("act", "log"):
+            game = content.get("game")
+            if not isinstance(game, str) or game not in LOG_GAMES:
+                return
+            if kind == "act":
+                await add_action(game, user, content.get("action"))
+                return
+            after = content.get("after")
+            valid = isinstance(after, str) and LOG_ID.fullmatch(after)
+            await self.send_json(await read_log(game, after if valid else None))
             return
         if not isinstance(room, str) or not ROOM.match(room):
             return
